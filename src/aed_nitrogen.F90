@@ -51,7 +51,7 @@ MODULE aed_nitrogen
 ! Nitrogen module contains equations for nitrification and denitrification
 !------------------------------------------------------------------------------+
    USE aed_core
-   USE aed_util,  ONLY: aed_gas_piston_velocity, aed_n2o_sat
+   USE aed_util,  ONLY: aed_gas_piston_velocity, aed_n2o_sat, MAX_PISTON
 
    IMPLICIT NONE
 
@@ -69,7 +69,6 @@ MODULE aed_nitrogen
       INTEGER  :: id_sed_amm, id_sed_nit, id_sed_n2o, id_sed_no2
       INTEGER  :: id_atm_n2o, id_atm_dep
       INTEGER  :: id_cell_vel
-      INTEGER  :: id_Fsed_n2o_dry, id_atemp
 
       !# Model parameters
       AED_REAL :: Rnitrif,Rdenit,Rn2o,Rdnra,kanammox !,Ranammox
@@ -86,12 +85,10 @@ MODULE aed_nitrogen
       LOGICAL  :: simNitrfpH,simNitrfLight,simNitrfSal
       LOGICAL  :: simDryDeposition,simWetDeposition
 
-      INTEGER  :: oxy_lim, simN2O, n2o_piston_model, Fsed_nit_model
+      INTEGER  :: oxy_lim, simN2O, Fsed_nit_model
+      INTEGER  :: n2o_piston_model(MAX_PISTON), n2o_schmidt_model, id_k_n2o
+      AED_REAL :: piston_min_depth
       INTEGER  :: sal_model
-
-      LOGICAL  :: simExposed
-      INTEGER  :: dry_model
-      AED_REAL :: Fsed_n2o_dry, theta_sed_dry
 
 
      CONTAINS
@@ -99,7 +96,6 @@ MODULE aed_nitrogen
          PROCEDURE :: calculate         => aed_calculate_nitrogen
          PROCEDURE :: calculate_benthic => aed_calculate_benthic_nitrogen
          PROCEDURE :: calculate_surface => aed_calculate_surface_nitrogen
-         PROCEDURE :: calculate_dry     => aed_calculate_dry_nitrogen
 !        PROCEDURE :: mobility          => aed_mobility_nitrogen
 !        PROCEDURE :: light_extinction  => aed_light_extinction_nitrogen
 !        PROCEDURE :: delete            => aed_delete_nitrogen
@@ -181,7 +177,11 @@ SUBROUTINE aed_define_nitrogen(data, namlst)
 
    INTEGER           :: simN2O  = 0
    INTEGER           :: oxy_lim = 1
-   INTEGER           :: n2o_piston_model = 4
+   ! piston model, or a list averaged by aed_gas_piston_velocity (e.g. 4, 7, 11); a single value works as before
+   INTEGER           :: n2o_piston_model(MAX_PISTON) = (/ 4, 0, 0, 0, 0 /)
+   INTEGER           :: n2o_schmidt_model = 2    ! aed_gas_piston_velocity Schmidt option (8 = N2O, Wanninkhof 2014)
+   AED_REAL          :: piston_min_depth = 1.0   ! m, depth floor passed to the piston models
+   CHARACTER(len=64) :: wind_variable = ''       ! e.g. 'VEG_Ug' (canopy wind); default is wind_speed
    INTEGER           :: Fsed_nit_model = 1
 
    LOGICAL           :: simNitrfpH = .false.
@@ -198,7 +198,8 @@ SUBROUTINE aed_define_nitrogen(data, namlst)
    CHARACTER(len=64) :: Fsed_n2o_variable=''
    CHARACTER(len=64) :: Fsed_no2_variable=''
 
-   LOGICAL           :: simExposed
+   ! Moved to aed_intertidal_bgc (libaed-riparian); read only to stop old configs
+   LOGICAL           :: simExposed       = .false.
    INTEGER           :: dry_model        = 0
    AED_REAL          :: theta_sed_dry    = one_
    AED_REAL          :: Fsed_n2o_dry     = zero_
@@ -222,6 +223,7 @@ SUBROUTINE aed_define_nitrogen(data, namlst)
                 nitrif_reactant_variable,denit_product_variable,nitrif_ph_variable,&
                 Fsed_amm_variable,Fsed_nit_variable,Fsed_n2o_variable,Fsed_no2_variable,&
                 simN2O, atm_n2o, oxy_lim, Rn2o, Fsed_n2o, Ksed_n2o, n2o_piston_model,&
+                n2o_schmidt_model, piston_min_depth, wind_variable,            &
                 Ranammox,kanammox, Rdnra, Kanmx_nit, Kanmx_amm, Kdnra_oxy,              &
                 simNitrfpH, simNitrfLight, simNitrfSal, K_sal, S0,             &
                 simDryDeposition, simWetDeposition, &
@@ -233,18 +235,17 @@ SUBROUTINE aed_define_nitrogen(data, namlst)
 !BEGIN
    print *,"        aed_nitrogen configuration"
 
-   !# Set defaults
-   data%simExposed    = .false.
-
    !---------------------------------------------------------------------------+
    ! Read the namelist
    read(namlst,nml=aed_nitrogen,iostat=status)
    IF (status /= 0) STOP 'Error reading namelist for &aed_nitrogen'
 
    IF(Ranammox>1e-10) STOP 'Ranammox is now deprecated; please replace with kanammox.'
-
-   !# Update configuration flags after options read in
-   IF (dry_model>0)  data%simExposed = .true.
+   IF (simExposed .OR. dry_model>0) THEN
+      print *,'aed_nitrogen: exposed-sediment N2O fluxes have moved to &aed_intertidal_bgc'
+      print *,'  (libaed-riparian); remove simExposed and dry_model from &aed_nitrogen'
+      STOP
+   ENDIF
 
    !---------------------------------------------------------------------------+
    ! Store config options and parameter values in module main data structure
@@ -279,6 +280,8 @@ SUBROUTINE aed_define_nitrogen(data, namlst)
 
    data%atm_n2o          = atm_n2o
    data%n2o_piston_model = n2o_piston_model
+   data%n2o_schmidt_model = n2o_schmidt_model
+   data%piston_min_depth = piston_min_depth
 
    data%Fsed_amm         = Fsed_amm/secs_per_day
    data%Fsed_nit         = Fsed_nit/secs_per_day
@@ -296,11 +299,6 @@ SUBROUTINE aed_define_nitrogen(data, namlst)
    data%atm_pn_dd        = MAX(zero_,atm_pn_dd/secs_per_day)  ! Remains unused ?
    data%atm_din_conc     = MAX(zero_,atm_din_conc)
    data%f_dindep_nox     = MIN(MAX(zero_,f_dindep_nox),one_)
-
-   data%dry_model        = dry_model
-   data%simExposed       = simExposed
-   data%theta_sed_dry    = theta_sed_dry
-   data%Fsed_n2o_dry     = Fsed_n2o_dry/secs_per_day
 
 
 
@@ -334,6 +332,9 @@ SUBROUTINE aed_define_nitrogen(data, namlst)
 
    !---------------------------------------------------------------------------+
    ! Register external state variable dependencies
+   ! id_oxy and id_ph are tested (> 0) in calculate whether or not linked:
+   ! give them a defined value first
+   data%id_oxy = 0 ; data%id_ph = 0
    data%use_oxy = nitrif_reactant_variable .NE. '' !Check for link to OXY module
    IF (data%use_oxy) data%id_oxy = aed_locate_variable(nitrif_reactant_variable)
    data%use_ph = nitrif_ph_variable .NE. ''        !Check for link to CAR module
@@ -355,12 +356,10 @@ SUBROUTINE aed_define_nitrogen(data, namlst)
    IF (data%use_sed_model_no2 .and. simN2O>1 ) &
      data%id_Fsed_no2 = aed_locate_sheet_variable(Fsed_no2_variable)
 
-   IF (data%use_sed_model_n2o .and. simN2O>0 .and. simExposed ) &
-     data%id_Fsed_n2o_dry = aed_locate_sheet_variable( TRIM(Fsed_n2o_variable)//'_dry' )
-
   data%id_sed_amm = 0 ; data%id_sed_nit = 0 ; data%id_sed_n2o = 0 ; data%id_sed_no2 = 0
   data%id_nitrf   = 0 ; data%id_denit   = 0 ; data%id_n2op    = 0 ; data%id_anammox = 0
   data%id_dnra    = 0 ; data%id_atm_n2o = 0 ; data%id_atm_dep = 0
+  data%id_k_n2o   = 0
 
    !---------------------------------------------------------------------------+
    ! Register diagnostic variables
@@ -378,6 +377,7 @@ SUBROUTINE aed_define_nitrogen(data, namlst)
 
     IF( simN2O>0 ) THEN
      data%id_atm_n2o = aed_define_sheet_diag_variable('n2o_atm','mmol N/m2/d','n2o atmospheric flux', surf=.TRUE.)
+     data%id_k_n2o = aed_define_sheet_diag_variable('n2o_k','m/d','N2O gas transfer velocity', surf=.TRUE.)
     ENDIF
     IF( simWetDeposition .OR. simDryDeposition ) THEN
      data%id_atm_dep = aed_define_sheet_diag_variable('din_atm','mmol N/m2/d','din atmospheric deposition flux', surf=.TRUE.)
@@ -389,12 +389,15 @@ SUBROUTINE aed_define_nitrogen(data, namlst)
    data%id_temp    = aed_locate_global('temperature')
    data%id_salt    = aed_locate_global('salinity')
    IF( simWetDeposition ) data%id_e_rain  = aed_locate_sheet_global('rain')
-   IF( simN2O>0 )         data%id_wind    = aed_locate_sheet_global('wind_speed')
+   IF( simN2O>0 .AND. wind_variable /= '' ) THEN
+                          data%id_wind    = aed_locate_sheet_variable(wind_variable)
+   ELSEIF( simN2O>0 ) THEN
+                          data%id_wind    = aed_locate_sheet_global('wind_speed')
+   ENDIF
    IF( simN2O>0 )         data%id_e_depth = aed_locate_global('layer_ht')
    IF( simN2O>0 )         data%id_cell_vel= aed_locate_global('cell_vel')! needed for k600
   !IF( simN2O>0 )         data%id_E_tau   = aed_locate_global('taub')    ! tau to be converted to velocity
   !IF( simN2O>0 )         data%id_E_dens  = aed_locate_global('density') ! density needed for tau-vel
-   IF( data%simExposed )  data%id_atemp =  aed_locate_sheet_global('air_temp')
 
 
 END SUBROUTINE aed_define_nitrogen
@@ -606,7 +609,7 @@ SUBROUTINE aed_calculate_surface_nitrogen(data,column,layer_idx)
      wind = _STATE_VAR_S_(data%id_wind)  ! Wind speed at 10m above surface (m/s)
      temp = _STATE_VAR_(data%id_temp)    ! Temperature (degrees Celsius)
      salt = _STATE_VAR_(data%id_salt)    ! Salinity (psu)
-     depth = MAX( _STATE_VAR_(data%id_E_depth), one_ )
+     depth = MAX( _STATE_VAR_(data%id_E_depth), data%piston_min_depth )
      IF (data%id_cell_vel > 0 ) vel = _STATE_VAR_(data%id_cell_vel)
 
      !-----------------------------------------------
@@ -618,7 +621,8 @@ SUBROUTINE aed_calculate_surface_nitrogen(data,column,layer_idx)
      ! transfer velocity k of Ho et al. 2016
      !kn2o_trans = 0.77*( (vel**0.5)*(depth**(-0.5)) + 0.266*wind**2. ) / 3.6e5
      kn2o_trans = aed_gas_piston_velocity(wind_hgt,wind,temp,salt,vel=vel,    &
-                 depth=depth,schmidt_model=2,piston_model=data%n2o_piston_model)
+                 depth=depth,schmidt_model=data%n2o_schmidt_model,piston_models=data%n2o_piston_model)
+     IF (data%id_k_n2o>0) _DIAG_VAR_S_(data%id_k_n2o) = kn2o_trans*secs_per_day
 
      !-----------------------------------------------
      ! First get the N2O concentration in the air-phase at atm interface
@@ -781,55 +785,6 @@ SUBROUTINE aed_calculate_benthic_nitrogen(data,column,layer_idx)
 
 
 END SUBROUTINE aed_calculate_benthic_nitrogen
-!+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
-
-
-
-!###############################################################################
-SUBROUTINE aed_calculate_dry_nitrogen(data,column,layer_idx)
-  !-------------------------------------------------------------------------------
-  ! Atmospheric component of the AED implementation of the OASIM model
-  ! Note DRY cells only refer to 2D (sheet) variables
-  !-------------------------------------------------------------------------------
-  !ARGUMENTS
-     CLASS (aed_nitrogen_data_t),INTENT(in) :: data
-     TYPE (aed_column_t),INTENT(inout) :: column(:)
-     INTEGER,INTENT(in) :: layer_idx
-  !
-  !LOCALS
-     AED_REAL :: Fsed_n2o, n2o_flux
-     AED_REAL :: temp
-  !
-  !-------------------------------------------------------------------------------
-  !BEGIN
-
-  IF (.NOT. data%simExposed ) RETURN
-
-  ! Set column time/location and environmenal properties
-  temp = _STATE_VAR_S_(data%id_atemp) ! local air temperature
-
-
-  !# CO2 exposed-sediment to air flux
-  IF(data%simN2O>0) THEN
-
-     IF ( data%use_sed_model_n2o ) THEN
-        Fsed_n2o = _DIAG_VAR_S_(data%id_Fsed_n2o_dry) / secs_per_day
-     ELSE
-        Fsed_n2o = data%Fsed_n2o_dry
-     ENDIF
-
-     n2o_flux = Fsed_n2o * (data%theta_sed_dry**(temp-20.0))
-
-     ! Store sediment-air flux as diagnostic variable (flux per surface area, per day)
-    IF (data%id_sed_n2o>0) _DIAG_VAR_S_(data%id_sed_n2o) = n2o_flux * secs_per_day
-
-     !# Store N2O flux across the soil-atm interface into
-     !  diagnostic variable (mmmol/m2/d)
-    IF (data%id_atm_n2o>0) _DIAG_VAR_S_(data%id_atm_n2o) = n2o_flux * secs_per_day
-
-  END IF
-
-END SUBROUTINE aed_calculate_dry_nitrogen
 !+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
 
