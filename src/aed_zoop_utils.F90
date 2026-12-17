@@ -86,7 +86,19 @@ MODULE aed_zoop_utils
       ! fixed N:C and P:C of phytoplankton prey without internal N / P states
       ! (simINDynamics / simIPDynamics = 0); used when id_phyIN / id_phyIP = 0
       AED_REAL :: phy_ncon(MAX_ZOOP_PREY) = 0., phy_pcon(MAX_ZOOP_PREY) = 0.
+      ! kind of each prey (PREY_OTHER/PREY_POC/PREY_PHY/PREY_ZOO), set at link time
+      INTEGER  :: prey_type(MAX_ZOOP_PREY) = 0
+      ! fixed N:C and P:C of zooplankton prey (the PREY group's INC_zoo / IPC_zoo)
+      AED_REAL :: prey_inc(MAX_ZOOP_PREY) = 0., prey_ipc(MAX_ZOOP_PREY) = 0.
+      ! N and P states that go with a detrital (OGM_poc) prey
+      INTEGER  :: id_preyN(MAX_ZOOP_PREY) = 0, id_preyP(MAX_ZOOP_PREY) = 0
    END TYPE
+
+   !# prey kinds (zoop_data_t%prey_type)
+   INTEGER,PARAMETER :: PREY_OTHER = 0  ! carbon only: no N or P accounting
+   INTEGER,PARAMETER :: PREY_POC   = 1  ! OGM_poc, with OGM_pon / OGM_pop
+   INTEGER,PARAMETER :: PREY_PHY   = 2  ! aed_phytoplankton group
+   INTEGER,PARAMETER :: PREY_ZOO   = 3  ! aed_zooplankton group (fixed INC / IPC)
 
 CONTAINS
 !===============================================================================

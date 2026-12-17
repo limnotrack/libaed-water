@@ -11,7 +11,7 @@ ffecal_zoo, 0.1, 0.05, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2,[COMMENT
 fexcr_zoo, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7,[COMMENT],real, Excretion fraction of respiration (-)
 ffecal_sed, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15,[COMMENT],real, Fraction of fecal pellets that sink directly to sediments (hard fraction) (-)
 theta_resp_zoo, 1, 1, 1.08, 1.08, 1.08, 1.08, 1.08, 1.08, 1.08, 1.08, 1.08, 1.08,[COMMENT],real, Temperature multiplier for zooplankton respiration (-)
-Tstd_zoo, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,[COMMENT],real, Standard temperature for zooplankton respiration temperature dependence (oC)
+Tstd_zoo, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20,[COMMENT],real, Standard temperature for zooplankton grazing temperature dependence (oC)
 Topt_zoo, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22, 22,[COMMENT],real, Optimal temperature for zooplankton temperature dependence (oC)
 Tmax_zoo, 38, 34, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30,[COMMENT],real, Maximum temperature for zooplankton temperature dependence (oC)
 saltfunc_zoo, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,[COMMENT],integer, Type of salinity limitation function used in mortality

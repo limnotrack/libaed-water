@@ -48,7 +48,7 @@
 
 #define _PHYLEN_ 3
 #define _PHYMOD_ 'PHY'
-#define _OGMPOC_ 'OGM'
+#define _OGMPOC_ 'OGM_poc'
 
 MODULE aed_zooplankton
 !-------------------------------------------------------------------------------
@@ -73,6 +73,7 @@ MODULE aed_zooplankton
       INTEGER  :: id_Pexctarget,id_Pmorttarget
       INTEGER  :: id_Cexctarget,id_Cmorttarget
       INTEGER  :: id_DICtarget = 0   ! respired carbon (dic_target_variable); 0 = not routed
+      INTEGER  :: id_NH4target = 0, id_FRPtarget = 0 ! inorganic excretion targets (optional)
       INTEGER  :: id_DOupttarget
       INTEGER  :: id_tem, id_sal, id_oxy, id_tstep
       INTEGER  :: id_grz,id_resp,id_mort
@@ -84,6 +85,7 @@ MODULE aed_zooplankton
       LOGICAL  :: simDNexcr, simDPexcr, simDCexcr
       LOGICAL  :: simPNexcr, simPPexcr, simPCexcr
       LOGICAL  :: simZoopFeedback
+      AED_REAL :: fexcr_inorg = 0.0  ! fraction of N and P excretion sent to NH4 / FRP
 
      CONTAINS
          PROCEDURE :: define            => aed_define_zooplankton
@@ -324,6 +326,10 @@ SUBROUTINE aed_define_zooplankton(data, namlst)
    CHARACTER(len=64)  :: dc_target_variable='' !dissolved carbon target variable
    CHARACTER(len=64)  :: pc_target_variable='' !particulate carbon target variable
    CHARACTER(len=64)  :: dic_target_variable='' !respired carbon target variable (e.g. CAR_dic)
+                                                !  '' = CAR_dic if it exists, else not routed
+   CHARACTER(len=64)  :: nh4_target_variable='' !inorganic N excretion target (e.g. NIT_amm)
+   CHARACTER(len=64)  :: frp_target_variable='' !inorganic P excretion target (e.g. PHS_frp)
+   AED_REAL           :: fexcr_inorg = 0.0      !fraction of N & P excretion sent to nh4/frp targets
    CHARACTER(len=128) :: dbase='aed_zoop_pars.nml'
 
    LOGICAL  :: simZoopFeedback = .TRUE.
@@ -341,6 +347,7 @@ SUBROUTINE aed_define_zooplankton(data, namlst)
                     dn_target_variable, pn_target_variable, dp_target_variable, &
                     pp_target_variable, dc_target_variable, pc_target_variable, &
                     dic_target_variable, &
+                    nh4_target_variable, frp_target_variable, fexcr_inorg, &
                     dbase, simZoopFeedback, diag_level
 !-----------------------------------------------------------------------
 !BEGIN
@@ -359,7 +366,7 @@ SUBROUTINE aed_define_zooplankton(data, namlst)
 
 
    CALL aed_bio_temp_function(data%num_zoops,            &
-                              data%zoops%theta_resp_zoo, &
+                              data%zoops%theta_grz_zoo,  &
                               data%zoops%Tstd_zoo,       &
                               data%zoops%Topt_zoo,       &
                               data%zoops%Tmax_zoo,       &
@@ -369,17 +376,34 @@ SUBROUTINE aed_define_zooplankton(data, namlst)
                               data%zoops%zoop_name)
 
 
-   ! Register link to prey state variables
-   DO zoop_i = 1,num_zoops
+   ! Register link to prey state variables, and record what kind each prey is
+   ! so its N and P can be accounted for in calculate.
+   DO zoop_i = 1,data%num_zoops
       phy_i = 0
       DO prey_i = 1,data%zoops(zoop_i)%num_prey
           data%zoops(zoop_i)%id_prey(prey_i) = aed_locate_variable( &
                                        data%zoops(zoop_i)%prey(prey_i)%zoop_prey)
+          data%zoops(zoop_i)%prey_type(prey_i) = PREY_OTHER
           !If the zooplankton prey is phytoplankton then also register state dependency on
           !internal nitrogen and phosphorus
           IF (data%zoops(zoop_i)%prey(prey_i)%zoop_prey(1:_PHYLEN_).EQ. _PHYMOD_) THEN
               phy_i = phy_i + 1
+              data%zoops(zoop_i)%prey_type(prey_i) = PREY_PHY
               CALL link_phyto_prey(data%zoops(zoop_i), prey_i, phy_i)
+          ELSEIF (TRIM(data%zoops(zoop_i)%prey(prey_i)%zoop_prey) .EQ. _OGMPOC_) THEN
+              !# detritus: its N and P are the OGM_pon / OGM_pop pools. Previously
+              !# the test compared 'OGM_poc' with 'OGM', which never matched, so
+              !# grazed POC brought no N or P and left PON / POP behind.
+              data%zoops(zoop_i)%prey_type(prey_i) = PREY_POC
+              data%zoops(zoop_i)%id_preyN(prey_i) = aed_locate_variable('OGM_pon')
+              data%zoops(zoop_i)%id_preyP(prey_i) = aed_locate_variable('OGM_pop')
+          ELSEIF (link_zoop_prey(data%zoops(zoop_i), prey_i)) THEN
+              !# another zooplankton group (AED issue 1): N and P at the prey's
+              !# own INC_zoo / IPC_zoo, matched by state id, not by name
+              data%zoops(zoop_i)%prey_type(prey_i) = PREY_ZOO
+          ELSE
+              print *,'    WARNING: aed_zooplankton: prey ', TRIM(data%zoops(zoop_i)%prey(prey_i)%zoop_prey), &
+                      ' of ', TRIM(data%zoops(zoop_i)%zoop_name), ' is carbon only (no N or P is gained or removed)'
           ENDIF
       ENDDO
    ENDDO
@@ -394,13 +418,30 @@ SUBROUTINE aed_define_zooplankton(data, namlst)
      data%id_Pexctarget = aed_locate_variable(dp_target_variable)
    ENDIF
    !# Respired carbon not sent to faeces (ffecal_zoo) or DOC (fexcr_zoo) goes to
-   !# dic_target_variable, using oxygen one for one. Without a target it is lost
-   !# (harness known issue K16), so warn.
+   !# dic_target_variable. It uses oxygen one for one whether or not a DIC
+   !# target exists (AED issue 3: previously no O2 was used without a target).
+   !# With no target given, CAR_dic is used if aed_carbon is configured before
+   !# aed_zooplankton.
+   IF (dic_target_variable .EQ. '') THEN
+     IF (aed_find_variable('CAR_dic') /= 0) THEN
+       dic_target_variable = 'CAR_dic'
+       print *,'    NOTE: aed_zooplankton: dic_target_variable not set - using CAR_dic'
+     ENDIF
+   ENDIF
    IF (dic_target_variable .NE. '') THEN
      data%id_DICtarget = aed_locate_variable(dic_target_variable)
    ELSE
-     print *,'    WARNING: aed_zooplankton: dic_target_variable not set - respired carbon'
-     print *,'             (1 - ffecal_zoo - fexcr_zoo) is lost (set it to e.g. ''CAR_dic'')'
+     print *,'    WARNING: aed_zooplankton: no dic_target_variable and no CAR_dic - respired carbon'
+     print *,'             (1 - ffecal_zoo - fexcr_zoo) is lost (it still uses O2)'
+   ENDIF
+   !# Optional inorganic N and P excretion (AED issue 4): fexcr_inorg of the N and
+   !# P excretion goes to NH4 / FRP, the rest to DON / DOP as before.
+   data%fexcr_inorg = MIN(one_, MAX(zero_, fexcr_inorg))
+   IF (nh4_target_variable .NE. '') data%id_NH4target = aed_locate_variable(nh4_target_variable)
+   IF (frp_target_variable .NE. '') data%id_FRPtarget = aed_locate_variable(frp_target_variable)
+   IF (data%fexcr_inorg > zero_ .AND. (data%id_NH4target == 0 .OR. data%id_FRPtarget == 0)) THEN
+     print *,'    WARNING: aed_zooplankton: fexcr_inorg > 0 needs nh4_target_variable and'
+     print *,'             frp_target_variable; the missing part stays in DON / DOP'
    ENDIF
    data%simDCexcr = dc_target_variable .NE. ''
    IF (data%simDCexcr) THEN
@@ -457,6 +498,7 @@ SUBROUTINE link_phyto_prey(zoop, prey_i, phy_i)
    TYPE(aed_variable_t),POINTER :: tvar
    INTEGER :: i
    LOGICAL :: found
+   AED_REAL :: xn, xp
 !
 !-------------------------------------------------------------------------------
 !BEGIN
@@ -466,8 +508,6 @@ SUBROUTINE link_phyto_prey(zoop, prey_i, phy_i)
       zoop%id_phyIN(phy_i) = aed_locate_variable(TRIM(pname)//'_IN')
    IF ( aed_find_variable(TRIM(pname)//'_IP') /= 0 ) &
       zoop%id_phyIP(phy_i) = aed_locate_variable(TRIM(pname)//'_IP')
-   IF ( zoop%id_phyIN(phy_i) /= 0 .AND. zoop%id_phyIP(phy_i) /= 0 ) RETURN
-
    found = .FALSE.
    IF ( zoop%id_prey(prey_i) /= 0 ) THEN
       IF ( aed_get_var(zoop%id_prey(prey_i), tvar) ) THEN
@@ -479,12 +519,25 @@ SUBROUTINE link_phyto_prey(zoop, prey_i, phy_i)
                         zoop%phy_ncon(phy_i) = phy%phytos(i)%X_ncon
                         zoop%phy_pcon(phy_i) = phy%phytos(i)%X_pcon
                         found = .TRUE.
+                        !# AED issue 4: warn when the zooplankton body ratio is
+                        !# above the most N or P this prey can hold, as even
+                        !# replete prey then cannot meet the grazer's need.
+                        xn = phy%phytos(i)%X_ncon ; xp = phy%phytos(i)%X_pcon
+                        IF ( phy%phytos(i)%simINDynamics > 0 ) xn = phy%phytos(i)%X_nmax
+                        IF ( phy%phytos(i)%simIPDynamics > 0 ) xp = phy%phytos(i)%X_pmax
+                        IF ( zoop%INC_zoo > xn ) &
+                           print '(5X,"WARNING: aed_zooplankton: ",A," INC_zoo (",G0.4,") > max N:C of prey ",A," (",G0.4,")")', &
+                                 TRIM(zoop%zoop_name), zoop%INC_zoo, TRIM(pname), xn
+                        IF ( zoop%IPC_zoo > xp ) &
+                           print '(5X,"WARNING: aed_zooplankton: ",A," IPC_zoo (",G0.4,") > max P:C of prey ",A," (",G0.4,")")', &
+                                 TRIM(zoop%zoop_name), zoop%IPC_zoo, TRIM(pname), xp
                      ENDIF
                   ENDDO
             END SELECT
          ENDIF
       ENDIF
    ENDIF
+   IF ( zoop%id_phyIN(phy_i) /= 0 .AND. zoop%id_phyIP(phy_i) /= 0 ) RETURN
    IF ( .NOT. found ) THEN
       print *,'ERROR: aed_zooplankton prey ', TRIM(pname), ' has no internal N or P state'
       print *,'       and is not a group of aed_phytoplankton configured before aed_zooplankton'
@@ -492,6 +545,42 @@ SUBROUTINE link_phyto_prey(zoop, prey_i, phy_i)
    ENDIF
 END SUBROUTINE link_phyto_prey
 !+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+
+
+!###############################################################################
+LOGICAL FUNCTION link_zoop_prey(zoop, prey_i)
+!-------------------------------------------------------------------------------
+! If prey prey_i is a group of an aed_zooplankton instance (this one or another
+! configured before it), record that group's fixed INC_zoo / IPC_zoo so the
+! grazer gains the prey's N and P (AED issue 1). The prey is matched by its
+! state id, so the 'ZOO_' prefix (or any other prefix) does not matter.
+!-------------------------------------------------------------------------------
+!ARGUMENTS
+   TYPE(zoop_data_t),INTENT(inout) :: zoop
+   INTEGER,INTENT(in) :: prey_i
+!
+!LOCALS
+   TYPE(aed_variable_t),POINTER :: tvar
+   INTEGER :: i
+!
+!-------------------------------------------------------------------------------
+!BEGIN
+   link_zoop_prey = .FALSE.
+   IF ( zoop%id_prey(prey_i) == 0 ) RETURN
+   IF ( .NOT. aed_get_var(zoop%id_prey(prey_i), tvar) ) RETURN
+   IF ( .NOT. ASSOCIATED(tvar%model) ) RETURN
+   SELECT TYPE ( zm => tvar%model )
+      CLASS IS ( aed_zooplankton_data_t )
+         DO i = 1, zm%num_zoops
+            IF ( zm%id_zoo(i) == zoop%id_prey(prey_i) ) THEN
+               zoop%prey_inc(prey_i) = zm%zoops(i)%INC_zoo
+               zoop%prey_ipc(prey_i) = zm%zoops(i)%IPC_zoo
+               link_zoop_prey = .TRUE.
+               RETURN
+            ENDIF
+         ENDDO
+   END SELECT
+END FUNCTION link_zoop_prey
 !+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 
 
@@ -510,8 +599,7 @@ SUBROUTINE aed_calculate_zooplankton(data,column,layer_idx)
    AED_REAL           :: zoo,temp,salinity,oxy !State variables
    AED_REAL           :: prey(MAX_ZOOP_PREY), grazing_prey(MAX_ZOOP_PREY) !Prey state variables
    AED_REAL           :: phy_INcon(MAX_ZOOP_PREY), phy_IPcon(MAX_ZOOP_PREY) !Internal nutrients for phytoplankton
-   AED_REAL           :: dn_excr, dp_excr, dc_excr !Excretion state variables
-   AED_REAL           :: pon, pop, poc !Mortaility and fecal pellet state variables
+   AED_REAL           :: prey_N(MAX_ZOOP_PREY), prey_P(MAX_ZOOP_PREY) !N and P per unit prey C
    AED_REAL           :: FGrazing_Limitation, f_T, f_Salinity, f_DO
    AED_REAL           :: pref_factor, Ctotal_prey !total concentration of available prey
    AED_REAL           :: food, grazing, respiration, mortality !Growth & decay functions
@@ -523,7 +611,6 @@ SUBROUTINE aed_calculate_zooplankton(data,column,layer_idx)
 !
 !-------------------------------------------------------------------------------
 !BEGIN
-   pon = 0.0 ; poc = 0.0 ; pop = 0.0  !## CAB [-Wmaybe-uninitialized]
    !# The grazing caps below are concentrations (prey above Cmin_grz_zoo) while
    !# food and grazing_prey are rates (per second): divide the caps by the step,
    !# or a scarce prey is grazed straight through zero within one step (K7).
@@ -533,15 +620,6 @@ SUBROUTINE aed_calculate_zooplankton(data,column,layer_idx)
    temp = _STATE_VAR_(data%id_tem)      ! local temperature
    salinity = _STATE_VAR_(data%id_sal)  ! local salinity
    oxy = _STATE_VAR_(data%id_oxy)  ! local oxygen
-
-   ! Retrieve current (local) state variable values.
-   IF (data%simDNexcr)  dn_excr = _STATE_VAR_(data%id_Nexctarget)
-   IF (data%simDPexcr)  dp_excr = _STATE_VAR_(data%id_Pexctarget)
-   IF (data%simDCexcr)  dc_excr = _STATE_VAR_(data%id_Cexctarget)
-
-   IF (data%simPNexcr)  pon = _STATE_VAR_(data%id_Nmorttarget)
-   IF (data%simPPexcr)  pop = _STATE_VAR_(data%id_Pmorttarget)
-   IF (data%simPCexcr)  poc = _STATE_VAR_(data%id_Cmorttarget)
 
    ! FIX 2026-08-29: the community-total diagnostics were being reset to zero
    ! INSIDE the per-group loop, so the accumulation at the end of each pass
@@ -570,13 +648,13 @@ SUBROUTINE aed_calculate_zooplankton(data,column,layer_idx)
        fGrazing_Limitation = fPrey_Limitation(data%zoops,zoop_i,Ctotal_prey)
 
       ! Get the temperature function
-      ! FIX 2026-08-29: theta_grz_zoo was passed here, but aed_bio_temp_function
-      ! (called at init) solved the aTn/bTn/kTn curve coefficients using
-      ! theta_resp_zoo. Evaluating the curve with a different theta than the one
-      ! it was fitted with gives an inconsistent f(T). Pass theta_resp_zoo.
+      ! Grazing temperature curve: fitted at init (aed_bio_temp_function) and
+      ! evaluated here with the same theta, theta_grz_zoo. AED issue 4: this
+      ! used theta_resp_zoo while respiration and mortality used theta_grz_zoo,
+      ! the reverse of the parameter names. Swapped 2026-12-18.
        f_T = fTemp_function(1, data%zoops(zoop_i)%Tmax_zoo,       &
                                data%zoops(zoop_i)%Tstd_zoo,       &
-                               data%zoops(zoop_i)%theta_resp_zoo, &
+                               data%zoops(zoop_i)%theta_grz_zoo,  &
                                data%zoops(zoop_i)%aTn,            &
                                data%zoops(zoop_i)%bTn,            &
                                data%zoops(zoop_i)%kTn, temp)
@@ -625,6 +703,17 @@ SUBROUTINE aed_calculate_zooplankton(data,column,layer_idx)
           food = food - grazing_prey(prey_i)
       ENDDO
 
+      ! AED issue 2: a prey at or near its Cmin_grz_zoo gives less than its
+      ! share, and the shortfall of the last prey in preference order is not
+      ! passed on, so the grazer must be credited with what the prey actually
+      ! gave, not with the demand set above. Otherwise the C in messy feeding
+      ! and growth (poc_excr, delta_C) is created from nothing.
+      IF (zoo > zero_) THEN
+         grazing = SUM(grazing_prey(1:data%zoops(zoop_i)%num_prey)) / zoo
+      ELSE
+         grazing = zero_
+      ENDIF
+
       ! Now determine nutrient composition of food based on prey type
       ! At this stage only the AED model state variables have multiple
       ! nutrients (C,N&P) so assume all others have a single nutrient
@@ -637,15 +726,24 @@ SUBROUTINE aed_calculate_zooplankton(data,column,layer_idx)
       grazing_p = zero_
       phy_i = 0
       DO prey_i = 1,data%zoops(zoop_i)%num_prey
-         IF (data%zoops(zoop_i)%prey(prey_i)%zoop_prey .EQ. _OGMPOC_) THEN
-            IF (poc > zero_) THEN
-                grazing_n = grazing_n + grazing_prey(prey_i) * pon/poc
-                grazing_p = grazing_p + grazing_prey(prey_i) * pop/poc
-            ELSE
-                grazing_n = zero_
-                grazing_p = zero_
+         prey_N(prey_i) = zero_ ; prey_P(prey_i) = zero_  ! N, P per unit prey C
+         SELECT CASE (data%zoops(zoop_i)%prey_type(prey_i))
+         CASE (PREY_POC)
+            !# detritus: N and P at the current PON:POC and POP:POC
+            IF (prey(prey_i) > zero_) THEN
+               IF (data%zoops(zoop_i)%id_preyN(prey_i) > 0) &
+                  prey_N(prey_i) = _STATE_VAR_(data%zoops(zoop_i)%id_preyN(prey_i)) / prey(prey_i)
+               IF (data%zoops(zoop_i)%id_preyP(prey_i) > 0) &
+                  prey_P(prey_i) = _STATE_VAR_(data%zoops(zoop_i)%id_preyP(prey_i)) / prey(prey_i)
             ENDIF
-         ELSEIF (data%zoops(zoop_i)%prey(prey_i)%zoop_prey(1:_PHYLEN_).EQ. _PHYMOD_) THEN
+            grazing_n = grazing_n + grazing_prey(prey_i) * prey_N(prey_i)
+            grazing_p = grazing_p + grazing_prey(prey_i) * prey_P(prey_i)
+         CASE (PREY_ZOO)
+            !# AED issue 1: zooplankton prey carry N and P at their own fixed
+            !# ratios. Their N and P leave with their carbon flux below.
+            grazing_n = grazing_n + grazing_prey(prey_i) * data%zoops(zoop_i)%prey_inc(prey_i)
+            grazing_p = grazing_p + grazing_prey(prey_i) * data%zoops(zoop_i)%prey_ipc(prey_i)
+         CASE (PREY_PHY)
             phy_i = phy_i + 1
             !# fixed-ratio prey (no _IN / _IP state): internal N, P = prey C x X_ncon, X_pcon (K6)
             IF (data%zoops(zoop_i)%id_phyIN(phy_i) > 0) THEN
@@ -663,12 +761,14 @@ SUBROUTINE aed_calculate_zooplankton(data,column,layer_idx)
             ! 'mmol N/m3' and 'mmol P/m3' already (see ~L428 and ~L451). The
             ! matching prey removal below (~L690) applies no divisor, so the
             ! uptake was 14x/31x smaller than the loss - a nutrient sink.
-            grazing_n = grazing_n + grazing_prey(prey_i) / prey(prey_i) * phy_INcon(phy_i)
-            grazing_p = grazing_p + grazing_prey(prey_i) / prey(prey_i) * phy_IPcon(phy_i)
-         ELSEIF (data%zoops(zoop_i)%prey(prey_i)%zoop_prey(1:15).EQ.'aed_zooplankton') THEN
-            grazing_n = grazing_n + grazing_prey(prey_i) * data%zoops(zoop_i)%INC_zoo
-            grazing_p = grazing_p + grazing_prey(prey_i) * data%zoops(zoop_i)%IPC_zoo
-         ENDIF
+            !# guard prey = 0 (grazing_prey is then 0, but 0/0 would give NaN)
+            IF (prey(prey_i) > zero_) THEN
+               prey_N(prey_i) = phy_INcon(phy_i) / prey(prey_i)
+               prey_P(prey_i) = phy_IPcon(phy_i) / prey(prey_i)
+            ENDIF
+            grazing_n = grazing_n + grazing_prey(prey_i) * prey_N(prey_i)
+            grazing_p = grazing_p + grazing_prey(prey_i) * prey_P(prey_i)
+         END SELECT
       ENDDO
 
 
@@ -678,7 +778,8 @@ SUBROUTINE aed_calculate_zooplankton(data,column,layer_idx)
       IF (oxy<data%zoops(zoop_i)%DOmin_zoo) THEN
         f_DO = 1.+((data%zoops(zoop_i)%DOmin_zoo-oxy)/ data%zoops(zoop_i)%DOmin_zoo )
       ENDIF
-      f_T = data%zoops(zoop_i)%theta_grz_zoo**(temp-20.)
+      ! respiration and mortality use theta_resp_zoo (AED issue 4, see above)
+      f_T = data%zoops(zoop_i)%theta_resp_zoo**(temp-20.)
 
 
 
@@ -759,40 +860,52 @@ SUBROUTINE aed_calculate_zooplankton(data,column,layer_idx)
             _FLUX_VAR_(data%zoops(zoop_i)%id_prey(prey_i)) =                         &
                        _FLUX_VAR_(data%zoops(zoop_i)%id_prey(prey_i)) +              &
                        ( -1.0 * grazing_prey(prey_i))
-            IF (data%zoops(zoop_i)%prey(prey_i)%zoop_prey .EQ. _OGMPOC_) THEN
-               IF (poc > zero_) THEN
-                  _FLUX_VAR_(data%id_Nmorttarget) =     &
-                          _FLUX_VAR_(data%id_Nmorttarget) + ( -1.0 * grazing_prey(prey_i) * pon/poc)
-                  _FLUX_VAR_(data%id_Pmorttarget) =     &
-                          _FLUX_VAR_(data%id_Pmorttarget) + ( -1.0 * grazing_prey(prey_i) * pop/poc)
-               ENDIF
-            ELSEIF (data%zoops(zoop_i)%prey(prey_i)%zoop_prey(1:_PHYLEN_).EQ. _PHYMOD_) THEN
+            SELECT CASE (data%zoops(zoop_i)%prey_type(prey_i))
+            CASE (PREY_POC)
+               !# the detritus' N and P go with its carbon
+               IF (data%zoops(zoop_i)%id_preyN(prey_i) > 0) &
+               _FLUX_VAR_(data%zoops(zoop_i)%id_preyN(prey_i)) =                     &
+                      _FLUX_VAR_(data%zoops(zoop_i)%id_preyN(prey_i)) - grazing_prey(prey_i) * prey_N(prey_i)
+               IF (data%zoops(zoop_i)%id_preyP(prey_i) > 0) &
+               _FLUX_VAR_(data%zoops(zoop_i)%id_preyP(prey_i)) =                     &
+                      _FLUX_VAR_(data%zoops(zoop_i)%id_preyP(prey_i)) - grazing_prey(prey_i) * prey_P(prey_i)
+            CASE (PREY_PHY)
                phy_i = phy_i + 1
                !# a fixed-ratio prey's N and P leave with its carbon (no separate state)
                IF (data%zoops(zoop_i)%id_phyIN(phy_i) > 0) &
                _FLUX_VAR_(data%zoops(zoop_i)%id_phyIN(phy_i)) =                      &
-                      _FLUX_VAR_(data%zoops(zoop_i)%id_phyIN(phy_i)) +               &
-                      ( -1.0 * grazing_prey(prey_i) / prey(prey_i) * phy_INcon(phy_i))
+                      _FLUX_VAR_(data%zoops(zoop_i)%id_phyIN(phy_i)) - grazing_prey(prey_i) * prey_N(prey_i)
                IF (data%zoops(zoop_i)%id_phyIP(phy_i) > 0) &
                _FLUX_VAR_(data%zoops(zoop_i)%id_phyIP(phy_i)) =                      &
-                      _FLUX_VAR_(data%zoops(zoop_i)%id_phyIP(phy_i)) +               &
-                       ( -1.0 * grazing_prey(prey_i) / prey(prey_i) * phy_IPcon(phy_i))
-            ENDIF
+                      _FLUX_VAR_(data%zoops(zoop_i)%id_phyIP(phy_i)) - grazing_prey(prey_i) * prey_P(prey_i)
+            END SELECT
+            !# PREY_ZOO: fixed body ratios, so its N and P leave with its carbon
          ENDDO
 
 
-         ! Respired carbon not routed to faeces or DOC: to DIC, consuming O2 (K16)
+         ! Respired carbon not routed to faeces or DOC goes to DIC (if there is
+         ! a target) and always uses O2 one for one (AED issue 3)
          IF (data%id_DICtarget > 0) THEN
             _FLUX_VAR_(data%id_DICtarget) = _FLUX_VAR_(data%id_DICtarget) +   &
                  (one_ - data%zoops(zoop_i)%ffecal_zoo - data%zoops(zoop_i)%fexcr_zoo) * respiration * zoo
+         ENDIF
+         IF (data%id_oxy > 0) THEN
             _FLUX_VAR_(data%id_oxy) = _FLUX_VAR_(data%id_oxy) -               &
                  (one_ - data%zoops(zoop_i)%ffecal_zoo - data%zoops(zoop_i)%fexcr_zoo) * respiration * zoo
          ENDIF
 
-         ! Now manage excretion contributions to DOM
+         ! Now manage excretion contributions to DOM (and, optionally, NH4 / FRP)
          IF (data%simDCexcr) THEN
             _FLUX_VAR_(data%id_Cexctarget) = _FLUX_VAR_(data%id_Cexctarget) +     &
                         (data%zoops(zoop_i)%fexcr_zoo * respiration * zoo + doc_excr)
+         ENDIF
+         IF (data%id_NH4target > 0 .AND. data%fexcr_inorg > zero_) THEN
+            _FLUX_VAR_(data%id_NH4target) = _FLUX_VAR_(data%id_NH4target) + data%fexcr_inorg * don_excr
+            don_excr = (one_ - data%fexcr_inorg) * don_excr
+         ENDIF
+         IF (data%id_FRPtarget > 0 .AND. data%fexcr_inorg > zero_) THEN
+            _FLUX_VAR_(data%id_FRPtarget) = _FLUX_VAR_(data%id_FRPtarget) + data%fexcr_inorg * dop_excr
+            dop_excr = (one_ - data%fexcr_inorg) * dop_excr
          ENDIF
          IF (data%simDNexcr) THEN
             _FLUX_VAR_(data%id_Nexctarget) = _FLUX_VAR_(data%id_Nexctarget) + (don_excr)
